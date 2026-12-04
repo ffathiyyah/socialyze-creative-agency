@@ -228,7 +228,10 @@ export const CONSULTATION_STATUSES: ConsultationStatus[] = [
   'Selesai',
 ];
 
-const DATA_DIR = path.resolve(process.cwd(), 'data');
+const IS_VERCEL = Boolean(process.env.VERCEL);
+const BUNDLED_DATA_DIR = path.resolve(process.cwd(), 'data');
+const BUNDLED_DB_FILE = path.join(BUNDLED_DATA_DIR, 'db.json');
+const DATA_DIR = IS_VERCEL ? '/tmp/socialyze-data' : BUNDLED_DATA_DIR;
 const DB_FILE = path.join(DATA_DIR, 'db.json');
 
 function createDefaultFaqs(now: string): FaqItem[] {
@@ -725,6 +728,15 @@ function loadStore(): StoreData {
       const parsed = JSON.parse(raw) as Partial<StoreData>;
       if (parsed && Array.isArray(parsed.users) && Array.isArray(parsed.packages)) {
         return migrateExistingStore(parsed);
+      }
+    }
+    if (IS_VERCEL && fs.existsSync(BUNDLED_DB_FILE)) {
+      const raw = fs.readFileSync(BUNDLED_DB_FILE, 'utf-8');
+      const parsed = JSON.parse(raw) as Partial<StoreData>;
+      if (parsed && Array.isArray(parsed.users) && Array.isArray(parsed.packages)) {
+        const migrated = migrateExistingStore(parsed);
+        saveStore(migrated);
+        return migrated;
       }
     }
   } catch (err) {

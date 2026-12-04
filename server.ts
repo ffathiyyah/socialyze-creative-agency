@@ -48,8 +48,11 @@ app.use(express.urlencoded({ extended: true }));
 app.use(express.json());
 app.use(express.static(path.resolve(process.cwd(), 'public')));
 
+const IS_VERCEL = Boolean(process.env.VERCEL);
 const sessionSecret = process.env.SESSION_SECRET || 'socialyze-dev-session-secret-2026';
-const SESSION_FILE = path.resolve(process.cwd(), 'data/sessions.json');
+const SESSION_FILE = IS_VERCEL
+  ? '/tmp/socialyze-data/sessions.json'
+  : path.resolve(process.cwd(), 'data/sessions.json');
 
 class FileSessionStore extends session.Store {
   private sessions = new Map<string, { expires: number; data: session.SessionData }>();
@@ -153,12 +156,93 @@ app.use((req: Request, _res: Response, next: NextFunction) => {
 });
 
 // File upload config (articles, portfolio & deliverables)
-const uploadDirArticles = path.resolve(process.cwd(), 'public/uploads/articles');
-const uploadDirPortfolio = path.resolve(process.cwd(), 'public/uploads/portfolio');
-const uploadDirDeliverables = path.resolve(process.cwd(), 'public/uploads/deliverables');
-fs.mkdirSync(uploadDirArticles, { recursive: true });
-fs.mkdirSync(uploadDirPortfolio, { recursive: true });
-fs.mkdirSync(uploadDirDeliverables, { recursive: true });
+const bundledUploadDirDeliverables = path.resolve(process.cwd(), 'public/uploads/deliverables');
+const uploadBaseDir = IS_VERCEL
+  ? '/tmp/socialyze-data/uploads'
+  : path.resolve(process.cwd(), 'public/uploads');
+const uploadDirArticles = path.join(uploadBaseDir, 'articles');
+const uploadDirPortfolio = path.join(uploadBaseDir, 'portfolio');
+const uploadDirDeliverables = path.join(uploadBaseDir, 'deliverables');
+try {
+  fs.mkdirSync(uploadDirArticles, { recursive: true });
+  fs.mkdirSync(uploadDirPortfolio, { recursive: true });
+  fs.mkdirSync(uploadDirDeliverables, { recursive: true });
+} catch {
+  // ignore read-only fs errors
+}
+if (IS_VERCEL) {
+  app.use('/uploads', express.static(uploadBaseDir));
+}
+
+const AUTH_COOKIE_NAME = 'soc_auth';
+
+function parseCookies(req: Request): Record<string, string> {
+  const header = req.headers.cookie;
+  const out: Record<string, string> = {};
+  if (!header) return out;
+  for (const part of header.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx === -1) continue;
+    const k = part.slice(0, idx).trim();
+    const v = part.slice(idx + 1).trim();
+    if (k) out[k] = decodeURIComponent(v);
+  }
+  return out;
+}
+
+function isHttpsRequest(req: Request): boolean {
+  const proto = String(req.headers['x-forwarded-proto'] || '').toLowerCase();
+  return req.secure || proto.includes('https');
+}
+
+function setAuthCookie(req: Request, res: Response, userId: number): void {
+  const exp = Date.now() + 7 * 24 * 60 * 60 * 1000;
+  const payload = `${userId}.${exp}`;
+  const sig = crypto.createHmac('sha256', sessionSecret).update(payload).digest('hex');
+  const https = isHttpsRequest(req);
+  res.cookie(AUTH_COOKIE_NAME, `${payload}.${sig}`, {
+    httpOnly: true,
+    secure: https,
+    sameSite: https ? 'none' : 'lax',
+    maxAge: 7 * 24 * 60 * 60 * 1000,
+    path: '/',
+  });
+}
+
+function clearAuthCookie(req: Request, res: Response): void {
+  const https = isHttpsRequest(req);
+  res.clearCookie(AUTH_COOKIE_NAME, {
+    httpOnly: true,
+    secure: https,
+    sameSite: https ? 'none' : 'lax',
+    path: '/',
+  });
+}
+
+function readAuthCookie(req: Request): number | null {
+  try {
+    const raw = parseCookies(req)[AUTH_COOKIE_NAME];
+    if (!raw) return null;
+    const parts = raw.split('.');
+    if (parts.length !== 3) return null;
+    const [uidStr, expStr, sig] = parts;
+    const uid = Number(uidStr);
+    const exp = Number(expStr);
+    if (!Number.isInteger(uid) || !Number.isFinite(exp) || exp <= Date.now()) return null;
+    const expectedSig = crypto
+      .createHmac('sha256', sessionSecret)
+      .update(`${uidStr}.${expStr}`)
+      .digest('hex');
+    const sigBuf = Buffer.from(sig, 'utf8');
+    const expBuf = Buffer.from(expectedSig, 'utf8');
+    if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+      return null;
+    }
+    return uid;
+  } catch {
+    return null;
+  }
+}
 
 function createUploadMiddleware(destDir: string, imagesOnly = true, maxFileSizeMb = 5) {
   return multer({
@@ -195,13 +279,21 @@ function addFlash(req: Request, type: 'success' | 'error', text: string): void {
 
 // Attach current user, flash messages & helpers to every view
 app.use((req: Request, res: Response, next: NextFunction) => {
-  const userId = req.session.userId;
+  let userId = req.session.userId;
+  if (!userId) {
+    const cookieUserId = readAuthCookie(req);
+    if (cookieUserId) {
+      userId = cookieUserId;
+      req.session.userId = cookieUserId;
+    }
+  }
   const currentUser = userId
     ? store.users.find((u) => u.id === userId && u.isActive) || null
     : null;
 
   if (userId && !currentUser) {
     delete req.session.userId;
+    clearAuthCookie(req, res);
   }
 
   res.locals.user = currentUser;
@@ -447,6 +539,7 @@ app.post('/login/', (req: Request, res: Response) => {
   }
 
   req.session.userId = user.id;
+  setAuthCookie(req, res, user.id);
   req.session.save(() => {
     if (nextUrl) {
       res.redirect(nextUrl);
@@ -542,6 +635,7 @@ app.post('/register/', (req: Request, res: Response) => {
   saveStore();
 
   req.session.userId = newUser.id;
+  setAuthCookie(req, res, newUser.id);
   addFlash(
     req,
     'success',
@@ -588,6 +682,7 @@ app.post('/staff-login/', (req: Request, res: Response) => {
   }
 
   req.session.userId = user.id;
+  setAuthCookie(req, res, user.id);
   req.session.save(() => {
     res.redirect(nextUrl);
   });
@@ -595,6 +690,7 @@ app.post('/staff-login/', (req: Request, res: Response) => {
 
 app.post('/logout/', (req: Request, res: Response) => {
   delete req.session.userId;
+  clearAuthCookie(req, res);
   addFlash(req, 'success', 'Anda telah keluar dari akun.');
   req.session.save(() => {
     res.redirect('/');
@@ -603,6 +699,7 @@ app.post('/logout/', (req: Request, res: Response) => {
 
 app.get('/logout/', (req: Request, res: Response) => {
   delete req.session.userId;
+  clearAuthCookie(req, res);
   req.session.save(() => {
     res.redirect('/');
   });
@@ -735,7 +832,10 @@ app.get('/deliverables/download/:deliverableId/:fileId/', requireAuth, (req: Req
     return;
   }
 
-  const fullPath = path.join(uploadDirDeliverables, path.basename(file.filename));
+  const safeFilename = path.basename(file.filename);
+  const candidateTmp = path.join(uploadDirDeliverables, safeFilename);
+  const candidateBundled = path.join(bundledUploadDirDeliverables, safeFilename);
+  const fullPath = fs.existsSync(candidateTmp) ? candidateTmp : candidateBundled;
   if (!fs.existsSync(fullPath)) {
     res.status(404).render('not_found', {
       pageTitle: 'File Tidak Tersedia — Socialyze',
@@ -2596,7 +2696,11 @@ app.post(
       if (replaceExisting) {
         for (const oldF of deliverable.files) {
           const p = path.join(uploadDirDeliverables, path.basename(oldF.filename));
-          if (fs.existsSync(p)) fs.unlinkSync(p);
+          try {
+            if (fs.existsSync(p)) fs.unlinkSync(p);
+          } catch {
+            // ignore read-only fs unlink error
+          }
         }
         deliverable.files = newFiles;
       } else {
@@ -2628,7 +2732,11 @@ app.post(
     if (fIdx !== -1) {
       const removed = deliverable.files[fIdx];
       const fullPath = path.join(uploadDirDeliverables, path.basename(removed.filename));
-      if (fs.existsSync(fullPath)) fs.unlinkSync(fullPath);
+      try {
+        if (fs.existsSync(fullPath)) fs.unlinkSync(fullPath);
+      } catch {
+        // ignore read-only fs unlink error
+      }
       deliverable.files.splice(fIdx, 1);
       deliverable.updatedAt = new Date().toISOString();
       saveStore();
@@ -2644,7 +2752,11 @@ app.post('/dashboard/results/:id/delete/', requireStaff, (req: Request, res: Res
     const target = store.deliverables[idx];
     for (const f of target.files) {
       const fullPath = path.join(uploadDirDeliverables, path.basename(f.filename));
-      if (fs.existsSync(fullPath)) fs.unlinkSync(fullPath);
+      try {
+        if (fs.existsSync(fullPath)) fs.unlinkSync(fullPath);
+      } catch {
+        // ignore read-only fs unlink error
+      }
     }
     store.deliverables.splice(idx, 1);
     saveStore();
@@ -2666,6 +2778,10 @@ app.use((err: unknown, req: Request, res: Response, _next: NextFunction) => {
   });
 });
 
-app.listen(PORT, HOST, () => {
-  console.log(`Socialyze Creative server running on http://${HOST}:${PORT}`);
-});
+export default app;
+
+if (!IS_VERCEL) {
+  app.listen(PORT, HOST, () => {
+    console.log(`Socialyze Creative server running on http://${HOST}:${PORT}`);
+  });
+}
